@@ -7,6 +7,7 @@ import { DesktopIcon } from './DesktopIcon'
 import { Notepad } from './apps/Notepad'
 import { FolderView, FolderItem } from './apps/FolderView'
 import { Chat } from './apps/Chat'
+import { WarRoom } from './apps/WarRoom'
 import { useState } from 'react'
 
 const INSTALL_GUIDE_CONTENT = `# SentryOS Install Guide
@@ -80,6 +81,7 @@ function DesktopContent() {
       id: 'chat',
       title: 'SentryOS Chat',
       icon: '💬',
+      appType: 'chat',
       x: 200,
       y: 80,
       width: 500,
@@ -89,6 +91,24 @@ function DesktopContent() {
       isMinimized: false,
       isMaximized: false,
       content: <Chat />
+    })
+  }
+
+  const openWarRoom = () => {
+    openWindow({
+      id: 'war-room',
+      title: 'Sentry War Room',
+      icon: '🚨',
+      appType: 'war-room',
+      x: 150,
+      y: 60,
+      width: 900,
+      height: 600,
+      minWidth: 700,
+      minHeight: 400,
+      isMinimized: false,
+      isMaximized: false,
+      content: <WarRoom />
     })
   }
 
@@ -139,12 +159,20 @@ function DesktopContent() {
       {/* Desktop icons area - z-10 to ensure it's above windows container */}
       <div className="absolute top-4 left-4 flex flex-col gap-2 z-10" onClick={(e) => e.stopPropagation()}>
         <DesktopIcon
-          id="install-guide"
-          label="Install Guide"
-          icon="document"
-          onDoubleClick={openInstallGuide}
-          selected={selectedIcon === 'install-guide'}
-          onSelect={() => setSelectedIcon('install-guide')}
+          id="war-room"
+          label="War Room"
+          icon="alert"
+          onDoubleClick={openWarRoom}
+          selected={selectedIcon === 'war-room'}
+          onSelect={() => setSelectedIcon('war-room')}
+        />
+        <DesktopIcon
+          id="chat"
+          label="Chat"
+          icon="chat"
+          onDoubleClick={openChatWindow}
+          selected={selectedIcon === 'chat'}
+          onSelect={() => setSelectedIcon('chat')}
         />
         <DesktopIcon
           id="agents-folder"
@@ -155,12 +183,12 @@ function DesktopContent() {
           onSelect={() => setSelectedIcon('agents-folder')}
         />
         <DesktopIcon
-          id="chat"
-          label="Chat"
-          icon="chat"
-          onDoubleClick={openChatWindow}
-          selected={selectedIcon === 'chat'}
-          onSelect={() => setSelectedIcon('chat')}
+          id="install-guide"
+          label="Install Guide"
+          icon="document"
+          onDoubleClick={openInstallGuide}
+          selected={selectedIcon === 'install-guide'}
+          onSelect={() => setSelectedIcon('install-guide')}
         />
       </div>
 

@@ -4,6 +4,7 @@ export interface WindowState {
   id: string
   title: string
   icon: string
+  appType?: string
   x: number
   y: number
   width: number
