@@ -6,6 +6,7 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter'
 import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism'
+import * as Sentry from '@sentry/nextjs'
 
 interface Message {
   id: string
@@ -78,12 +79,28 @@ export function Chat() {
       timestamp: new Date()
     }
 
+    // Log message submission
+    Sentry.logger.info('chat.message.submitted', {
+      messageId: userMessage.id,
+      messageLength: userMessage.content.length,
+      conversationLength: messages.length,
+    })
+
+    // Track message submission metric
+    Sentry.metrics.increment('chat.message.submitted', 1)
+
     setMessages(prev => [...prev, userMessage])
     setInput('')
     setIsLoading(true)
     setCurrentTool(null)
 
+    const requestStartTime = Date.now()
+
     try {
+      Sentry.logger.debug('chat.api.request', {
+        messageId: userMessage.id,
+      })
+
       const response = await fetch('/api/chat', {
         method: 'POST',
         headers: {
@@ -98,6 +115,15 @@ export function Chat() {
       })
 
       if (!response.ok) {
+        Sentry.logger.error('chat.api.response.error', {
+          messageId: userMessage.id,
+          status: response.status,
+        })
+
+        Sentry.metrics.increment('chat.api.error', 1, {
+          tags: { status: response.status.toString() },
+        })
+
         throw new Error('Failed to get response')
       }
 
@@ -139,12 +165,21 @@ export function Chat() {
                 streamingContent += parsed.text
                 setCurrentTool(null) // Clear tool status when text starts flowing
                 // Update the streaming message
-                setMessages(prev => prev.map(msg => 
-                  msg.id === streamingMessageId 
+                setMessages(prev => prev.map(msg =>
+                  msg.id === streamingMessageId
                     ? { ...msg, content: streamingContent }
                     : msg
                 ))
               } else if (parsed.type === 'tool_start') {
+                Sentry.logger.debug('chat.tool.start', {
+                  messageId: userMessage.id,
+                  toolName: parsed.tool,
+                })
+
+                Sentry.metrics.increment('chat.tool.start', 1, {
+                  tags: { toolName: parsed.tool },
+                })
+
                 setCurrentTool({
                   name: parsed.tool,
                   status: 'running'
@@ -155,11 +190,32 @@ export function Chat() {
                   elapsed: parsed.elapsed
                 } : null)
               } else if (parsed.type === 'done') {
+                const duration = Date.now() - requestStartTime
+
+                Sentry.logger.info('chat.response.complete', {
+                  messageId: userMessage.id,
+                  durationMs: duration,
+                  responseLength: streamingContent.length,
+                })
+
+                Sentry.metrics.distribution('chat.response.duration', duration, {
+                  unit: 'millisecond',
+                })
+
+                Sentry.metrics.gauge('chat.response.length', streamingContent.length)
+
                 setCurrentTool(null)
               } else if (parsed.type === 'error') {
+                Sentry.logger.error('chat.response.error', {
+                  messageId: userMessage.id,
+                  errorMessage: parsed.message,
+                })
+
+                Sentry.metrics.increment('chat.response.error', 1)
+
                 streamingContent = 'Sorry, I encountered an error processing your request.'
-                setMessages(prev => prev.map(msg => 
-                  msg.id === streamingMessageId 
+                setMessages(prev => prev.map(msg =>
+                  msg.id === streamingMessageId
                     ? { ...msg, content: streamingContent }
                     : msg
                 ))
@@ -176,7 +232,21 @@ export function Chat() {
       if (!streamingContent) {
         setMessages(prev => prev.filter(msg => msg.id !== streamingMessageId))
       }
-    } catch {
+    } catch (error) {
+      Sentry.logger.error('chat.error', {
+        messageId: userMessage.id,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      })
+
+      Sentry.metrics.increment('chat.error', 1)
+
+      Sentry.captureException(error, {
+        tags: {
+          component: 'chat',
+          messageId: userMessage.id,
+        },
+      })
+
       const errorMessage: Message = {
         id: crypto.randomUUID(),
         role: 'assistant',

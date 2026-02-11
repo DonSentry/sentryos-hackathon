@@ -1,4 +1,5 @@
 import { query } from '@anthropic-ai/claude-agent-sdk'
+import * as Sentry from '@sentry/nextjs'
 
 const SYSTEM_PROMPT = `You are a helpful personal assistant designed to help with general research, questions, and tasks.
 
@@ -22,24 +23,73 @@ interface MessageInput {
 }
 
 export async function POST(request: Request) {
+  const requestId = crypto.randomUUID()
+  const startTime = Date.now()
+
+  // Log chat request start
+  Sentry.logger.info('chat.request.start', {
+    requestId,
+    timestamp: new Date().toISOString(),
+  })
+
+  // Track chat request counter
+  Sentry.metrics.increment('chat.request.count', 1, {
+    tags: { endpoint: 'chat' },
+  })
+
   try {
     const { messages } = await request.json() as { messages: MessageInput[] }
 
     if (!messages || !Array.isArray(messages)) {
+      Sentry.logger.warn('chat.request.invalid', {
+        requestId,
+        reason: 'missing_messages_array',
+      })
+
+      Sentry.metrics.increment('chat.request.error', 1, {
+        tags: { type: 'validation', reason: 'missing_messages' },
+      })
+
       return new Response(
         JSON.stringify({ error: 'Messages array is required' }),
         { status: 400, headers: { 'Content-Type': 'application/json' } }
       )
     }
 
+    // Track message count
+    Sentry.metrics.gauge('chat.messages.count', messages.length, {
+      tags: { requestId },
+    })
+
+    Sentry.logger.debug('chat.messages.received', {
+      requestId,
+      messageCount: messages.length,
+      lastMessageRole: messages[messages.length - 1]?.role,
+    })
+
     // Get the last user message
     const lastUserMessage = messages.filter(m => m.role === 'user').pop()
     if (!lastUserMessage) {
+      Sentry.logger.warn('chat.request.invalid', {
+        requestId,
+        reason: 'no_user_message',
+      })
+
+      Sentry.metrics.increment('chat.request.error', 1, {
+        tags: { type: 'validation', reason: 'no_user_message' },
+      })
+
       return new Response(
         JSON.stringify({ error: 'No user message found' }),
         { status: 400, headers: { 'Content-Type': 'application/json' } }
       )
     }
+
+    Sentry.logger.info('chat.query.start', {
+      requestId,
+      userMessageLength: lastUserMessage.content.length,
+      conversationLength: messages.length,
+    })
 
     // Build conversation context
     const conversationContext = messages
@@ -53,9 +103,16 @@ export async function POST(request: Request) {
 
     // Create a streaming response
     const encoder = new TextEncoder()
+    let toolUsageCount = 0
+    let responseTokens = 0
+
     const stream = new ReadableStream({
       async start(controller) {
         try {
+          Sentry.logger.debug('chat.stream.start', {
+            requestId,
+          })
+
           // Use the claude-agent-sdk query function with all default tools enabled
           for await (const message of query({
             prompt: fullPrompt,
@@ -77,6 +134,7 @@ export async function POST(request: Request) {
               const event = message.event
               // Handle content block delta events for text streaming
               if (event.type === 'content_block_delta' && event.delta?.type === 'text_delta') {
+                responseTokens += event.delta.text.length
                 controller.enqueue(encoder.encode(
                   `data: ${JSON.stringify({ type: 'text_delta', text: event.delta.text })}\n\n`
                 ))
@@ -89,6 +147,18 @@ export async function POST(request: Request) {
               if (Array.isArray(content)) {
                 for (const block of content) {
                   if (block.type === 'tool_use') {
+                    toolUsageCount++
+
+                    Sentry.logger.info('chat.tool.used', {
+                      requestId,
+                      toolName: block.name,
+                      toolId: block.id,
+                    })
+
+                    Sentry.metrics.increment('chat.tool.usage', 1, {
+                      tags: { toolName: block.name },
+                    })
+
                     controller.enqueue(encoder.encode(
                       `data: ${JSON.stringify({ type: 'tool_start', tool: block.name })}\n\n`
                     ))
@@ -106,6 +176,24 @@ export async function POST(request: Request) {
 
             // Signal completion
             if (message.type === 'result' && message.subtype === 'success') {
+              const duration = Date.now() - startTime
+
+              Sentry.logger.info('chat.request.complete', {
+                requestId,
+                durationMs: duration,
+                toolsUsed: toolUsageCount,
+                responseLength: responseTokens,
+              })
+
+              Sentry.metrics.distribution('chat.request.duration', duration, {
+                tags: { status: 'success' },
+                unit: 'millisecond',
+              })
+
+              Sentry.metrics.gauge('chat.tools.used', toolUsageCount, {
+                tags: { requestId },
+              })
+
               controller.enqueue(encoder.encode(
                 `data: ${JSON.stringify({ type: 'done' })}\n\n`
               ))
@@ -113,6 +201,15 @@ export async function POST(request: Request) {
 
             // Handle errors
             if (message.type === 'result' && message.subtype !== 'success') {
+              Sentry.logger.error('chat.query.failed', {
+                requestId,
+                subtype: message.subtype,
+              })
+
+              Sentry.metrics.increment('chat.request.error', 1, {
+                tags: { type: 'query_failed', subtype: message.subtype },
+              })
+
               controller.enqueue(encoder.encode(
                 `data: ${JSON.stringify({ type: 'error', message: 'Query did not complete successfully' })}\n\n`
               ))
@@ -122,6 +219,22 @@ export async function POST(request: Request) {
           controller.enqueue(encoder.encode('data: [DONE]\n\n'))
           controller.close()
         } catch (error) {
+          Sentry.logger.error('chat.stream.error', {
+            requestId,
+            error: error instanceof Error ? error.message : 'Unknown error',
+          })
+
+          Sentry.metrics.increment('chat.request.error', 1, {
+            tags: { type: 'stream_error' },
+          })
+
+          Sentry.captureException(error, {
+            tags: {
+              component: 'chat_stream',
+              requestId,
+            },
+          })
+
           console.error('Stream error:', error)
           controller.enqueue(encoder.encode(
             `data: ${JSON.stringify({ type: 'error', message: 'Stream error occurred' })}\n\n`
@@ -139,6 +252,30 @@ export async function POST(request: Request) {
       },
     })
   } catch (error) {
+    const duration = Date.now() - startTime
+
+    Sentry.logger.error('chat.request.error', {
+      requestId,
+      durationMs: duration,
+      error: error instanceof Error ? error.message : 'Unknown error',
+    })
+
+    Sentry.metrics.increment('chat.request.error', 1, {
+      tags: { type: 'request_error' },
+    })
+
+    Sentry.metrics.distribution('chat.request.duration', duration, {
+      tags: { status: 'error' },
+      unit: 'millisecond',
+    })
+
+    Sentry.captureException(error, {
+      tags: {
+        component: 'chat_api',
+        requestId,
+      },
+    })
+
     console.error('Chat API error:', error)
 
     return new Response(
